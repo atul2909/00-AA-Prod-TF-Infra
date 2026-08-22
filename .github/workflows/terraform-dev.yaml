@@ -1,0 +1,77 @@
+name: "Terraform - Dev Environment"
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'environments/Dev/**'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'environments/Dev/**'
+  workflow_dispatch: # Allows manual trigger from GitHub UI
+
+# Explicit top-level permissions required for OIDC token issuance and repository checkout
+permissions:
+  id-token: write # Required for requesting the JWT token for AWS OIDC authentication
+  contents: read  # Required for checking out repository code
+
+jobs:
+  terraform-dev:
+    name: "Dev Infrastructure Pipeline"
+    runs-on: ubuntu-latest
+
+    # Set working directory to the Dev environment folder
+    defaults:
+      run:
+        working-directory: environments/Dev
+
+    steps:
+      # Step 1: Checkout the root workspace code
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Step 2: Generate a short-lived (1-hour) GitHub token via GitHub App
+      # Replaces static personal access tokens with ephemeral, bot-based credentials
+      - name: Generate Module Access Token via GitHub App
+        id: generate_module_token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.GHA_APP_ID }}
+          private-key: ${{ secrets.GHA_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      # Step 3: Inject the short-lived GitHub App token into Git config
+      # Allows terraform init to pull private modules without embedding static secrets
+      - name: Configure Git for Private Modules
+        run: |
+          git config --global url."https://x-access-token:${{ steps.generate_module_token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+
+      # Step 4: Setup Terraform CLI on the runner
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.x
+
+      # Step 5: Authenticate to AWS via OIDC (Passwordless)
+      # Assumes IAM Role dynamically based on GitHub repository OIDC trust relationship
+      - name: AWS OIDC Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-actions-dev-role
+          aws-region: us-east-1
+
+      # Step 6: Initialize Terraform (Downloads providers and private modules)
+      - name: Terraform Init
+        run: terraform init -upgrade
+
+      # Step 7: Generate Execution Plan
+      - name: Terraform Plan
+        run: terraform plan -no-color -out=tfplan
+
+      # Step 8: Apply Changes on Main Branch Push Only
+      - name: Terraform Apply
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: terraform apply -auto-approve tfplan
